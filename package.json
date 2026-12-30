@@ -1,6 +1,7 @@
 {
   "name": "@local/composer-predictions",
-  "version": "0.1.4",
+  "version": "0.1.5",
+  "license": "MIT",
   "description": "A cat companion for DeepSeek Harness with next-message suggestions and per-turn cache hit history",
   "private": true,
   "type": "module",
