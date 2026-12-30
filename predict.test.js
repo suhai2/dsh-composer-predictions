@@ -1,15 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apply } from './index.js';
+import { mount } from './index.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join, dirname, basename } from 'node:path';
 import { coverage, isPredicting, parse, measure } from './predict.js';
 
 const usage = (read, total = 10000) => ({ inputTokens:total-read, cacheReadTokens:read, outputTokens:13, totalTokens:total+13 });
 const main = Object.freeze({sessionId:'chat', provider:'test',model:'m',reasoningEffort:'high',system:'fixed',messages:Object.freeze([{role:'user',content:[{type:'text',text:'hello'}]}]),tools:[{name:'a'}],toolHistory:{tools:[],updates:[]},maxTokens:8192});
 const answer = {role:'assistant',source:{provider:'test',model:'m',replayState:{blocks:[]}},content:[{type:'text',text:'answer'}]};
-function setup(t, response = {}) {
+function temp(t) {
+  const dir=mkdtempSync(join(import.meta.dirname,'.prediction-test-'));
+  t.after(()=>{
+    assert.equal(dirname(dir),import.meta.dirname);
+    assert.match(basename(dir),/^\.prediction-test-[\w-]+$/);
+    rmSync(dir,{recursive:true});
+  });
+  return dir;
+}
+function setup(t, response = {}, dir=temp(t)) {
   const handlers = {}, calls = [];
   let endpoint;
-  apply({on:(k,v)=>{handlers[k]=v;},connection:{fetch:{register:r=>{endpoint=r;}}},llm:{async *stream(o){
+  mount({on:(k,v)=>{handlers[k]=v;},connection:{fetch:{register:r=>{endpoint=r;}}},llm:{async *stream(o){
     calls.push(o);
     if (response.beforeStream) await response.beforeStream(o,handlers);
     if(response.tool) yield {type:'block-start',blockType:'tool-call'};
@@ -17,7 +28,7 @@ function setup(t, response = {}) {
     yield {type:'text-delta',text:response.text ?? '{"suggestion":"跑一下测试"}'};
     yield {type:'usage',usage:response.usage ?? usage(9500,11200)};
     yield {type:'finish',reason:{kind:'stop'}};
-  }}});
+  }}},dir);
   t.after(handlers.dispose);
   let turn=0;
   const fire=(type,d={})=>handlers['session/event']({id:'chat',header:response.header ?? {}},{type,data:{turn,...d}});
@@ -38,8 +49,42 @@ function setup(t, response = {}) {
     assert.notEqual(state.phase,'wait');
     return state;
   };
-  return {chat,fire,step,send,calls,raw};
+  return {chat,fire,step,send,calls,raw,handlers};
 }
+
+test('opt-out survives host restart before any client connects, and on removes it',async t=>{
+  const dir=temp(t), first=setup(t,{},dir);
+  await first.send('off'); await first.send('off'); first.handlers.dispose();
+  const second=setup(t,{},dir); second.chat();
+  assert.equal(second.calls.length,0); assert.equal((await second.send('status')).mode,'off');
+  assert.equal((await second.send('status','other')).mode,'on');
+  await second.send('on'); second.handlers.dispose();
+  const third=setup(t,{},dir); third.chat(); assert.equal(third.calls.length,1);
+});
+test('storage failure does not acknowledge an unsuccessful opt-out',async t=>{
+  const dir=join(temp(t),'prefs'), host=setup(t,{},dir);
+  await host.send('status'); writeFileSync(dir,'blocked');
+  const state=await host.send('off'); assert.equal(state.mode,'on'); assert.equal(state.storageError,true);
+});
+test('active turns survive long gaps before and after the model call',async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval'],now:1000});
+  const h=setup(t); h.fire('turn/start'); t.mock.timers.tick(70*60000);
+  h.step(usage(100)); t.mock.timers.tick(70*60000);
+  h.fire('turn/end',{reason:{kind:'completed'}});
+  assert.equal((await h.send('settled')).sample.prediction.base,10000); assert.equal(h.calls.length,1);
+});
+test('disposed agent releases unfinished turn',async t=>{
+  const h=setup(t); h.fire('turn/start'); h.step(usage(100));
+  h.handlers['agent/disposed']({agent:{id:'chat'}}); h.fire('turn/end',{reason:{kind:'completed'}});
+  assert.equal(h.calls.length,0); assert.equal((await h.send('status')).reason,'skipped');
+});
+test('inactive hint expires and watch reconnects without disabling or generating',async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval'],now:1000});
+  const h=setup(t); h.chat(); const {revision}=await h.send('settled');
+  t.mock.timers.tick(61*60000);
+  const r=await h.raw('watch','chat',{revision});
+  assert.equal(r.mode,'on'); assert.equal(r.revision,0); assert.equal(r.suggestion,undefined); assert.equal(h.calls.length,1);
+});
 test('cache metrics require trustworthy disjoint token buckets',()=>{
   assert.equal(coverage(10000,usage(9499)).percent,94.9);
   assert.equal(coverage(10000,usage(11000,12000)).percent,100);
@@ -52,15 +97,16 @@ test('only accept single plain lines or explicit abstention',()=>{
   for (const s of ['/plan','a\nb','x'.repeat(241),'','<tool>','a\u202eb']) assert.equal(parse(JSON.stringify({suggestion:s})),undefined);
   assert.equal(parse('not JSON'),undefined);
 });
-test('prediction request considers edits to existing work before new questions',async t=>{
+test('prediction request checks user intent with forward and backward reasoning',async t=>{
   const {send,chat,calls}=setup(t);
   await send('on'); chat(); await send('settled');
   assert.equal(calls.length,1);
   const prompt=calls[0].messages.at(-1).content[0].text;
-  assert.match(prompt,/^This is an app-generated request for a suggested next user message\./);
-  assert.match(prompt,/Before choosing a new content question, consider whether they want an operation on material already produced\./);
+  assert.match(prompt,/^This is an app-generated request to predict the user's next message\./);
+  assert.match(prompt,/Reason backward: Why did the user ask their last question\?/);
+  assert.match(prompt,/Predict what the user is most likely to say, not what you think they should do\./);
   assert.match(prompt,/one line, at most 240 characters\./);
-  assert.match(prompt,/use null only if every concrete next move is arbitrary\.$/);
+  assert.match(prompt,/Return null only if neither forward nor backward reasoning provides a reasonable basis for one\.$/);
 });
 test('one switch, session isolation, deduplication and automatic background verification',async t=>{
   const {send,calls,chat}=setup(t); chat();

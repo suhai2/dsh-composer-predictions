@@ -26,13 +26,23 @@ export function coverage(base, usage) {
   return { ...m, base, percent: Math.min(100, Math.floor(1000 * m.read / base) / 10) };
 }
 
-const instruction = `This is an app-generated request for a suggested next user message. The user did not write this message.
+const instruction = `This is an app-generated request to predict the user's next message. The user did not write this message.
 
-Your suggestion will appear in the user's empty message composer. They can accept it, edit it, or ignore it; it will not be sent automatically.
+Your prediction will appear in the user's empty message composer. They can accept it, edit it, or ignore it; it will not be sent automatically.
 
-Predict this user's next message from the whole conversation. Before choosing a new content question, consider whether they want an operation on material already produced. The object may be the assistant's own answer, a draft, a list, a comparison, or an external artifact. They may want to reuse it in a different form, make it easier to read or copy, obtain more items of the same kind, retry an earlier response after discussing its flaw, or make one precise change. Choose such a move only when the user's purpose, prior reactions, or intended use supports it. Preserve the actual object and requested deliverable; an adjacent explanation or extra content is a different action. If no transformation is supported, choose the strongest grounded question, reply, or continuation. Keep the necessary linked requirements, without inventing observations or a new agenda.
+Predict this user's next message from the whole conversation.
 
-Return only one valid JSON object with exactly one field: {"suggestion":"<next user message>"} or {"suggestion":null}. Do not include Markdown fences or any surrounding text. Set suggestion to exactly one natural message in the user's voice, one line, at most 240 characters. No alternatives or explanation. Prefer a grounded prediction; use null only if every concrete next move is arbitrary.`;
+Use the user's past behavior, wording, and reactions to the assistant's answers to understand their actual goal, progress so far, and unmet needs. Consider whether they want to move the task forward, work with existing material, explore the topic further, or correct or challenge the latest answer.
+
+Reason backward: Why did the user ask their last question? Now that they have the answer, what are they most likely to care about? If the most obvious prediction is wrong, what else might better fit their actual intent?
+
+Predict what the user is most likely to say, not what you think they should do. Preserve any requirements that need to stay together. Do not invent facts, needs, or new goals.
+
+Return only one valid JSON object with exactly one field: {"suggestion":"<next user message>"} or {"suggestion":null}.
+
+Write one natural message in the user's own voice and style, one line, at most 240 characters. Do not include alternatives, explanations, Markdown formatting, or any other text.
+
+Prefer a grounded prediction. Return null only if neither forward nor backward reasoning provides a reasonable basis for one.`;
 
 export function parse(text) {
   try {

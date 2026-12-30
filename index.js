@@ -1,8 +1,14 @@
 import { coverage, isPredicting, measure, predict } from './predict.js';
+import { createHash } from 'node:crypto';
+import { mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 export const inject = ['llm', 'connection'];
 const PATH = '/api/local-composer-predictions';
 const TTL = 15 * 60_000;
+const IDLE = 60 * 60_000;
+const digest = value => createHash('sha256').update(value).digest('hex');
 const route = o => JSON.stringify([o.provider, o.model, o.reasoningEffort]);
 
 // A missing metric is not a zero hit. Neither one changes the user's switch.
@@ -63,19 +69,47 @@ function cancel(s) {
 }
 
 export function apply(ctx) {
+  const root = process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+  const profile = process.env.DSH_PROFILE_DIR || process.env.DSH_PROFILE || 'default';
+  return mount(ctx, join(root, 'dsh-composer-predictions', digest(profile)));
+}
+
+export function mount(ctx, directory) {
   const sessions = new Map();
-  const disabled = new Set();
+  // One empty file per opt-out. No conversation data or unbounded in-memory set.
+  const marker = id => join(directory, digest(id) + '.off');
   function ensure(id) {
-    if (disabled.has(id)) return;
-    if (!sessions.has(id)) sessions.set(id, {revision:0, listeners:new Set()});
+    if (!sessions.has(id)) {
+      try {
+        statSync(marker(id));
+        return;
+      } catch (err) {
+        // Never start a billable call on an unreadable preference.
+        if (err.code !== 'ENOENT') return {storageError:true};
+      }
+      sessions.set(id, {revision:0, listeners:new Set(), idleAt:Date.now()+IDLE});
+    }
     return sessions.get(id);
   }
-  // Expire request snapshots independently of the switch and latest suggestion.
+  // Release an unfinished frame if the agent exits without a turn/end.
+  ctx.on('agent/disposed', ({agent}) => {
+    const s = sessions.get(agent.id);
+    if (s?.turn === undefined) return;
+    clear(s);
+    s.reason = 'skipped';
+    s.expires = Date.now() + TTL;
+    s.idleAt = Date.now() + IDLE;
+    notify(s);
+  });
   const prune = setInterval(() => {
-    for (const s of sessions.values()) {
-      if (s.expires <= Date.now() && !s.job) {
-        clear(s);
+    const now = Date.now();
+    for (const [id,s] of sessions) {
+      if (s.turn !== undefined || s.job) continue;
+      if (s.idleAt <= now && !s.listeners.size) {
+        sessions.delete(id);
+      } else if (s.expires <= now) {
         s.sample = s.previous = s.reason = s.expires = undefined;
+        notify(s);
       }
     }
   }, 15_000);
@@ -94,7 +128,6 @@ export function apply(ctx) {
       if (s.frame) finishCheck(s);
       if (s.sample?.pending && s.sample.route !== route(request)) s.sample.base = undefined;
       s.frame = { request };
-      s.expires = Date.now() + TTL;
     }
     return next();
   });
@@ -103,7 +136,7 @@ export function apply(ctx) {
     const {origin, delegationDepth} = session.header;
     if (origin === 'subagent' || origin === 'side' || delegationDepth > 0) return;
     const s = e.type === 'turn/start' ? ensure(session.id) : sessions.get(session.id);
-    if (!s) return;
+    if (!s || s.storageError) return;
     const d = e.data;
     if (e.type === 'turn/start' || e.type === 'user/message') {
       if (s.hint) { s.hint = undefined; notify(s); }
@@ -113,7 +146,6 @@ export function apply(ctx) {
       clear(s);
       s.reason = undefined;
       s.turn = d.turn;
-      s.expires = Date.now() + TTL;
       return;
     }
     if (s.turn === undefined || s.turn !== d.turn) return;
@@ -133,6 +165,8 @@ export function apply(ctx) {
     if (e.type !== 'turn/end') return;
     const f = s.frame;
     clear(s);
+    s.expires = Date.now() + TTL;
+    s.idleAt = Date.now() + IDLE;
     if (f || d.reason?.kind === 'completed') finishCheck(s);
     if (d.reason?.kind !== 'completed') s.reason = 'skipped';
     else if (!f?.answer) s.reason ??= 'capture';
@@ -150,14 +184,23 @@ export function apply(ctx) {
 
   async function handle(id, action, signal, query) {
     let s = sessions.get(id);
+    // Commit before acknowledging the switch. A failed write leaves the old mode intact.
+    try {
+      if (action === 'off') {
+        mkdirSync(directory, {recursive:true, mode:0o700});
+        writeFileSync(marker(id), '', {flag:'a', mode:0o600});
+      } else if (action === 'on') unlinkSync(marker(id));
+    } catch (err) {
+      if (action !== 'on' || err.code !== 'ENOENT') return {...view(s), storageError:true};
+    }
     if (action === 'off') {
-      disabled.add(id);
       if (s) { cancel(s); sessions.delete(id); notify(s); }
       return view();
     }
-    if (action === 'on') disabled.delete(id);
-    if (!s && (action === 'status' || action === 'on')) s = ensure(id);
+    if (!s) s = ensure(id);
+    if (s?.storageError) return {mode:'off', storageError:true};
     if (!s) return view();
+    s.idleAt = Date.now() + IDLE;
     if (action === 'dismiss' && s.hint && query.get('ticket') === s.hint.hintId) {
       s.hint = undefined;
       notify(s);
@@ -191,7 +234,12 @@ export function apply(ctx) {
       if (s.job === job) s.reason = deadline.aborted ? 'timeout' : combined.aborted ? 'cancelled' : 'failed';
     } finally {
       timing.requestMs = Math.round(performance.now() - start);
-      if (s.job === job) { s.job = null; notify(s); }
+      if (s.job === job) {
+        s.job = null;
+        s.expires = Date.now() + TTL;
+        s.idleAt = Date.now() + IDLE;
+        notify(s);
+      }
     }
   }
 

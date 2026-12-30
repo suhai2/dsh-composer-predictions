@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Composer predictions",
-    "description": "On by default. Each background prediction after a reply adds a potentially billable model call, even when away or editing a draft. Suggestions appear only in an empty composer. Tab inserts a draft. Esc dismisses it. Zero cache reads or missing readings turn the switch amber without stopping predictions."
+    "description": "A cat suggests your next message. Tab inserts a draft; Esc dismisses it. Hover for 3 seconds to see chat turns with low cache hit rates. Click to toggle. On by default. Each prediction adds a potentially billable model call, even when away or editing a draft."
   }
 }
